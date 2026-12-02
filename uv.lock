@@ -319,7 +319,7 @@ wheels = [
 
 [[package]]
 name = "moodle-cli"
-version = "1.2.0"
+version = "1.2.1"
 source = { editable = "." }
 dependencies = [
     { name = "httpx" },
