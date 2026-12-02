@@ -585,3 +585,74 @@ def test_cli_submit_dry_run_confirmation_and_yes(monkeypatch, tmp_path):
     res_dir = runner.invoke(app, ["submit", "50", "--text-file", str(tmp_path), "--yes", "--json"])
     assert res_dir.exit_code == 2
     assert "Not a regular file" in res_dir.stdout
+
+
+def test_cli_assignment_displays_feedback_files_and_relogin_tip(configured_site, monkeypatch):
+    from moodle_cli import assignments, cli
+
+    monkeypatch.setattr(cli, "_stdout_is_tty", lambda: True)
+    monkeypatch.setattr(
+        assignments,
+        "get_assignment",
+        lambda assignment_id, year=None: {
+            "id": assignment_id,
+            "name": "Exercise 1",
+            "course": "Computer Networks",
+            "due": "2026-11-19 21:59",
+            "cutoff": None,
+            "url": "https://moodle.runi.ac.il/2027/mod/assign/view.php?id=53001",
+            "description": "",
+            "attachments": [],
+            "submission": {
+                "status": "submitted",
+                "last_modified": "2026-11-19 15:56",
+                "files": [{"filename": "Ex1.pdf", "url": "https://moodle.runi.ac.il/2027/pluginfile.php/1/Ex1.pdf"}],
+                "grading_status": "graded",
+            },
+            "grade": "97.00 / 100.00",
+            "feedback_comments": None,
+            "feedback_files": [
+                {
+                    "filename": "Graded submission (TomaGrade)",
+                    "url": "https://moodle.runi.ac.il/2027/plagiarism/tomagrade/getfile.php?cmid=53001&userid=22329",
+                }
+            ],
+        },
+    )
+    res = runner.invoke(app, ["assignment", "3279"])
+    assert res.exit_code == 0, res.stdout
+    assert "Submitted files:" in res.stdout
+    assert "Ex1.pdf" in res.stdout
+    assert "Feedback files:" in res.stdout
+    assert "Graded submission (TomaGrade)" in res.stdout
+    assert "tomagrade/getfile.php" in res.stdout
+
+    # When graded with no feedback files and no stored private_token, show helpful tip
+    monkeypatch.setattr(
+        assignments,
+        "get_assignment",
+        lambda assignment_id, year=None: {
+            "id": assignment_id,
+            "name": "Exercise 1",
+            "course": "Computer Networks",
+            "due": "2026-11-19 21:59",
+            "cutoff": None,
+            "url": "https://moodle.runi.ac.il/2027/mod/assign/view.php?id=53001",
+            "description": "",
+            "attachments": [],
+            "submission": {
+                "status": "submitted",
+                "last_modified": "2026-11-19 15:56",
+                "files": [],
+                "grading_status": "graded",
+            },
+            "grade": "97.00 / 100.00",
+            "feedback_comments": None,
+            "feedback_files": [],
+        },
+    )
+    res_tip = runner.invoke(app, ["assignment", "3279"])
+    assert res_tip.exit_code == 0, res_tip.stdout
+    collapsed = " ".join(res_tip.stdout.split())
+    assert "TomaGrade" in collapsed
+    assert "mdl auth login" in collapsed

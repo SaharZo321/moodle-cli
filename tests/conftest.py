@@ -7,7 +7,7 @@ import os
 import pytest
 import respx
 
-from moodle_cli import client
+from moodle_cli import auth, client, websession
 from moodle_cli.config import Config, save_config, set_lang_override
 
 
@@ -22,6 +22,8 @@ def isolated_config(tmp_path, monkeypatch):
     monkeypatch.setenv("MOODLE_CLI_DATA_DIR", str(data_dir))
     set_lang_override(None)
     client._user_id_cache.clear()
+    websession._SESSION_CACHE.clear()
+    auth._PRIVATE_TOKENS.clear()
     yield cfg_file
     set_lang_override(None)
 

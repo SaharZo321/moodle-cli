@@ -340,6 +340,7 @@ def auth_login(
             info = auth.verify_token(year=target_year, token=tok, base_url=effective_base, site_url=effective_site)
             method = "token"
 
+        private_tok = auth.consume_private_token(tok)
         saved_to = save_token(
             year=target_year,
             token=tok,
@@ -348,6 +349,7 @@ def auth_login(
             lang=state.lang,
             site_url=effective_site,
             set_default_site=explicit_site,
+            private_token=private_tok,
         )
         return {
             "ok": True,
@@ -663,9 +665,27 @@ def cmd_assignment(
             console.print("\n[bold]Attachments:[/bold]")
             for f in a["attachments"]:
                 console.print(f"  - {_esc(f['filename'])}: {_esc(f['url'])}")
+        if sub.get("files"):
+            console.print("\n[bold]Submitted files:[/bold]")
+            for f in sub["files"]:
+                console.print(f"  - {_esc(f['filename'])}: {_esc(f['url'])}")
         if a["feedback_comments"]:
             console.print("\n[bold]Feedback:[/bold]")
             console.print(_clean_term(a["feedback_comments"]), markup=False, highlight=False, emoji=False)
+        if a.get("feedback_files"):
+            console.print("\n[bold]Feedback files:[/bold]")
+            for f in a["feedback_files"]:
+                console.print(f"  - {_esc(f['filename'])}: {_esc(f['url'])}")
+        elif (a["grade"] or sub.get("grading_status") == "graded") and not a["feedback_comments"]:
+            try:
+                has_private_token = bool(get_site(state.year).private_token)
+            except AuthError:
+                has_private_token = True
+            if not has_private_token:
+                console.print(
+                    "\n[dim]Tip: If this assignment uses an external grader (such as TomaGrade), "
+                    "run `mdl auth login` once so the CLI can fetch web-only feedback files.[/dim]"
+                )
 
     _run(state, lambda: assignments.get_assignment(assignment_id, state.year), render)
 
@@ -960,7 +980,7 @@ def cmd_search(
 @app.command("read")
 def cmd_read(
     ctx: typer.Context,
-    url: str = typer.Argument(..., help="Moodle file URL (pluginfile.php) or Page URL."),
+    url: str = typer.Argument(..., help="Moodle file URL (pluginfile.php or feedback file) or Page URL."),
     offset: int = typer.Option(0, "--offset", help="Character offset for long documents."),
     year: YearOpt = None,
     as_json: JsonOpt = False,
@@ -988,7 +1008,7 @@ def cmd_read(
 @app.command("download")
 def cmd_download(
     ctx: typer.Context,
-    target: str = typer.Argument(..., help="A Moodle file URL (pluginfile.php) OR a course (ID, number, or name)."),
+    target: str = typer.Argument(..., help="A Moodle file URL (pluginfile.php or feedback file) OR a course (ID, number, or name)."),
     out: Optional[str] = typer.Option(None, "--out", "-o", help="Destination file or directory."),
     section: Optional[str] = typer.Option(None, "--section", help="When downloading a course, only sections matching this text."),
     overwrite: bool = typer.Option(False, "--overwrite", help="Overwrite existing files instead of skipping."),

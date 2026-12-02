@@ -55,8 +55,21 @@ def launch_url(
     return f"{resolved}/admin/tool/mobile/launch.php?{query}"
 
 
-def parse_mobile_redirect(location: str) -> str:
-    """Extract the wstoken from a moodlemobile://token=<base64> redirect Location header."""
+_PRIVATE_TOKENS: dict[str, str] = {}
+
+
+def _remember_private_token(token: str, private_token: str | None) -> None:
+    if private_token and private_token.strip():
+        _PRIVATE_TOKENS[token] = private_token.strip()
+
+
+def consume_private_token(token: str) -> str | None:
+    """Return and clear the mobile privatetoken captured alongside `token`, if any."""
+    return _PRIVATE_TOKENS.pop(token, None)
+
+
+def parse_mobile_redirect_tokens(location: str) -> tuple[str, str | None]:
+    """Extract (wstoken, privatetoken) from a moodlemobile://token=<base64> redirect Location header."""
     if "token=" not in location:
         raise AuthError("Moodle launch redirect did not contain a mobile token.")
     encoded = location.split("token=", 1)[1].split("&", 1)[0].split("#", 1)[0].strip()
@@ -69,7 +82,15 @@ def parse_mobile_redirect(location: str) -> str:
     parts = decoded.split(":::")
     if len(parts) < 2 or not parts[1].strip():
         raise AuthError("Unexpected Moodle mobile token format.")
-    return parts[1].strip()
+    private_token = parts[2].strip() if len(parts) >= 3 and parts[2].strip() else None
+    return parts[1].strip(), private_token
+
+
+def parse_mobile_redirect(location: str) -> str:
+    """Extract the wstoken from a moodlemobile://token=<base64> redirect Location header."""
+    token, private_token = parse_mobile_redirect_tokens(location)
+    _remember_private_token(token, private_token)
+    return token
 
 
 def extract_cookie_pair(raw: str, year: int | None = None) -> tuple[str | None, str]:
@@ -361,6 +382,9 @@ def _login_with_moodle_token_endpoint(
         ) from exc
     if isinstance(payload, dict) and isinstance(payload.get("token"), str) and payload["token"].strip():
         token = payload["token"].strip()
+        raw_private = payload.get("privatetoken")
+        if isinstance(raw_private, str) and raw_private.strip():
+            _remember_private_token(token, raw_private.strip())
         info = verify_token(year=year, token=token, site_url=resolved_site)
         return token, info
     code = str(payload.get("errorcode") or "").lower() if isinstance(payload, dict) else ""

@@ -930,3 +930,451 @@ def test_submit_assignment_files_text_draft_finalize_and_validation(configured_s
     assert team_res["finalized"] is False
     assert any(f["filename"] == "image_page1.png" for f in team_res["files"])
     assert any("other group members" in w for w in team_res["warnings"])
+
+
+def test_assignment_feedback_files_filter_editpdf_junk_and_discover_tomagrade(moodle_api):
+    from moodle_cli.config import save_token
+
+    save_token(2027, "tok2027secretvalue", private_token="priv2027secretvalue")
+
+    def rest_handler(request: httpx.Request):
+        body = request.content.decode()
+        if "core_webservice_get_site_info" in body:
+            return httpx.Response(200, json={"userid": 22329})
+        if "tool_mobile_get_autologin_key" in body:
+            assert "MoodleMobile" in request.headers.get("user-agent", "")
+            return httpx.Response(
+                200,
+                json={
+                    "key": "autologinkey123",
+                    "autologinurl": "https://moodle.runi.ac.il/2027/admin/tool/mobile/autologin.php",
+                },
+            )
+        if "mod_assign_get_assignments" in body:
+            return httpx.Response(
+                200,
+                json={
+                    "courses": [
+                        {
+                            "id": 102,
+                            "fullname": "Computer Networks",
+                            "assignments": [
+                                {"id": 10, "cmid": 50001, "name": "EditPDF HW", "duedate": 0, "cutoffdate": 0},
+                                {"id": 11, "cmid": 53001, "name": "TomaGrade HW", "duedate": 0, "cutoffdate": 0},
+                            ],
+                        }
+                    ]
+                },
+            )
+        if "mod_assign_get_submission_status" in body and "assignid=10" in body:
+            return httpx.Response(
+                200,
+                json={
+                    "lastattempt": {"submission": {"status": "submitted", "timemodified": 0, "plugins": []}, "gradingstatus": "graded"},
+                    "feedback": {
+                        "gradefordisplay": "95.00 / 100.00",
+                        "plugins": [
+                            {
+                                "type": "editpdf",
+                                "fileareas": [
+                                    {"area": "download", "files": [{"filename": "graded.pdf", "fileurl": "https://moodle.runi.ac.il/2027/webservice/pluginfile.php/1/assignfeedback_editpdf/download/1/graded.pdf"}]},
+                                    {"area": "combined", "files": [{"filename": "combined.pdf", "fileurl": "https://moodle.runi.ac.il/2027/webservice/pluginfile.php/1/assignfeedback_editpdf/combined/1/combined.pdf"}]},
+                                    {"area": "stamps", "files": [{"filename": "tick.png", "fileurl": "https://moodle.runi.ac.il/2027/webservice/pluginfile.php/1/assignfeedback_editpdf/stamps/1/tick.png"}]},
+                                ],
+                            }
+                        ],
+                    },
+                },
+            )
+        if "mod_assign_get_submission_status" in body and "assignid=11" in body:
+            return httpx.Response(
+                200,
+                json={
+                    "lastattempt": {"submission": {"status": "submitted", "timemodified": 0, "plugins": []}, "gradingstatus": "graded"},
+                    "feedback": {
+                        "gradefordisplay": "97.00 / 100.00",
+                        "plugins": [
+                            {
+                                "type": "editpdf",
+                                "fileareas": [
+                                    {"area": "download", "files": []},
+                                    {"area": "combined", "files": [{"filename": "combined.pdf", "fileurl": "https://moodle.runi.ac.il/2027/webservice/pluginfile.php/1/assignfeedback_editpdf/combined/2/combined.pdf"}]},
+                                ],
+                            },
+                            {"type": "file", "fileareas": [{"area": "feedback_files", "files": []}]},
+                        ],
+                    },
+                },
+            )
+        return httpx.Response(404)
+
+    moodle_api.post("https://moodle.runi.ac.il/2027/webservice/rest/server.php").mock(side_effect=rest_handler)
+    moodle_api.post("https://moodle.runi.ac.il/2027/admin/tool/mobile/autologin.php").mock(
+        return_value=httpx.Response(
+            303,
+            headers={
+                "location": "https://moodle.runi.ac.il/2027/my/",
+                "set-cookie": "MoodleSession2027=websess123; Path=/",
+            },
+        )
+    )
+    moodle_api.get("https://moodle.runi.ac.il/2027/mod/assign/view.php?id=50001").mock(
+        return_value=httpx.Response(
+            200,
+            text=(
+                '<html><body>'
+                '<a href="https://[::1:badport/broken">bad</a>'
+                '<a href="https://moodle.runi.ac.il/2027/plagiarism/tomagrade/getfile.php?cmid=50001&amp;userid=22329">'
+                'Press here to view the graded submission</a>'
+                '</body></html>'
+            ),
+        )
+    )
+    moodle_api.get("https://moodle.runi.ac.il/2027/mod/assign/view.php?id=53001").mock(
+        return_value=httpx.Response(
+            200,
+            text=(
+                '<html><body><table><tr><th>Feedback files</th>'
+                '<td><a href="https://moodle.runi.ac.il/2027/plagiarism/tomagrade/getfile.php?cmid=53001&amp;userid=22329">'
+                'Press here to view the graded submission</a></td></tr></table></body></html>'
+            ),
+        )
+    )
+
+    # 1. EditPDF keeps download/graded.pdf, strips combined.pdf/stamps, merges TomaGrade, and skips malformed anchors
+    a10 = assignments.get_assignment(10)
+    assert [f["filename"] for f in a10["feedback_files"]] == ["graded.pdf", "Graded submission (TomaGrade)"]
+
+    # 2. TomaGrade assignment discovers the getfile.php link via web session
+    a11 = assignments.get_assignment(11)
+    assert a11["feedback_files"] == [
+        {
+            "filename": "Graded submission (TomaGrade)",
+            "url": "https://moodle.runi.ac.il/2027/plagiarism/tomagrade/getfile.php?cmid=53001&userid=22329",
+        }
+    ]
+
+
+def test_download_and_read_tomagrade_web_session_file(moodle_api, tmp_path):
+    from moodle_cli.config import save_token
+
+    save_token(2027, "tok2027secretvalue", private_token="priv2027secretvalue")
+
+    writer = PdfWriter()
+    writer.add_blank_page(width=72, height=72)
+    pdf_buf = io.BytesIO()
+    writer.write(pdf_buf)
+    pdf_bytes = pdf_buf.getvalue()
+
+    def rest_handler(request: httpx.Request):
+        body = request.content.decode()
+        if "core_webservice_get_site_info" in body:
+            return httpx.Response(200, json={"userid": 22329})
+        if "tool_mobile_get_autologin_key" in body:
+            return httpx.Response(
+                200,
+                json={
+                    "key": "autologinkey123",
+                    "autologinurl": "https://moodle.runi.ac.il/2027/admin/tool/mobile/autologin.php",
+                },
+            )
+        return httpx.Response(404)
+
+    moodle_api.post("https://moodle.runi.ac.il/2027/webservice/rest/server.php").mock(side_effect=rest_handler)
+    moodle_api.post("https://moodle.runi.ac.il/2027/admin/tool/mobile/autologin.php").mock(
+        return_value=httpx.Response(
+            303,
+            headers={
+                "location": "https://moodle.runi.ac.il/2027/my/",
+                "set-cookie": "MoodleSession2027=websess123; Path=/",
+            },
+        )
+    )
+
+    toma_url = "https://moodle.runi.ac.il/2027/plagiarism/tomagrade/getfile.php?cmid=53001&userid=22329"
+    cdn_url = "https://files.tomagrade.example/signed/ex1_graded.pdf?sig=abc"
+
+    def cdn_handler(request: httpx.Request):
+        # MoodleSession cookie must never be forwarded off-origin
+        assert "MoodleSession" not in request.headers.get("cookie", "")
+        return httpx.Response(
+            200,
+            content=pdf_bytes,
+            headers={
+                "content-type": "application/pdf",
+                "content-disposition": 'attachment; filename="Ex1_graded_97.pdf"',
+            },
+        )
+
+    moodle_api.get(toma_url).mock(
+        return_value=httpx.Response(302, headers={"location": cdn_url})
+    )
+    moodle_api.get(cdn_url).mock(side_effect=cdn_handler)
+
+    res = reading.download_file(toma_url, dest=tmp_path)
+    assert res["skipped"] is False
+    assert res["filename"] == "Ex1_graded_97.pdf"
+    assert (tmp_path / "Ex1_graded_97.pdf").read_bytes() == pdf_bytes
+
+    read_res = reading.read_content(toma_url)
+    assert read_res["name"] == "Ex1_graded_97.pdf"
+    assert "--- page 1 ---" in read_res["text"]
+
+
+def test_tomagrade_download_requires_private_token(configured_site):
+    toma_url = "https://moodle.runi.ac.il/2027/plagiarism/tomagrade/getfile.php?cmid=53001&userid=22329"
+    with pytest.raises(AuthError, match="mdl auth login"):
+        reading.download_file(toma_url)
+
+
+def test_websession_security_boundaries_refresh_and_content_disposition(moodle_api, tmp_path):
+    from moodle_cli import websession
+    from moodle_cli.config import get_site, save_token
+
+    save_token(2027, "tok2027secretvalue", private_token="priv2027secretvalue")
+    site = get_site(2027)
+    toma_url = "https://moodle.runi.ac.il/2027/plagiarism/tomagrade/getfile.php?cmid=53001&userid=22329"
+
+    # 1. Content-Disposition parsing: boundary, RFC 5987 charset, control chars, traversal
+    assert reading._filename_from_content_disposition('attachment; x-filename="wrong.pdf"; filename="right.pdf"') == "right.pdf"
+    assert reading._filename_from_content_disposition("attachment; filename*=UTF-8''ex1%20%D7%A6%D7%99%D7%95%D7%9F.pdf") == "ex1 ציון.pdf"
+    assert reading._filename_from_content_disposition("attachment; filename*=ISO-8859-1''caf%E9.pdf") == "café.pdf"
+    assert reading._filename_from_content_disposition("attachment; filename*=UTF-8''..%2F..%2Fevil%0d%0aname.pdf") == "evilname.pdf"
+
+    # 2. Failed autologin (redirect to /login/ even with MoodleSession cookie) raises AuthError and does not cache
+    def rest_handler(request: httpx.Request):
+        body = request.content.decode()
+        if "core_webservice_get_site_info" in body:
+            return httpx.Response(200, json={"userid": 22329})
+        if "tool_mobile_get_autologin_key" in body:
+            return httpx.Response(
+                200,
+                json={
+                    "key": "k1",
+                    "autologinurl": "https://moodle.runi.ac.il/2027/admin/tool/mobile/autologin.php",
+                },
+            )
+        return httpx.Response(404)
+
+    moodle_api.post("https://moodle.runi.ac.il/2027/webservice/rest/server.php").mock(side_effect=rest_handler)
+    moodle_api.post("https://moodle.runi.ac.il/2027/admin/tool/mobile/autologin.php").mock(
+        return_value=httpx.Response(
+            303,
+            headers={
+                "location": "https://moodle.runi.ac.il/2027/login/index.php",
+                "set-cookie": "MoodleSession2027=anon_sess; Path=/",
+            },
+        )
+    )
+    with pytest.raises(AuthError, match="did not establish"):
+        websession.get_web_session_cookies(site)
+    assert websession._load_cached_cookies(site) is None
+
+    # 3. Untrusted autologinurl (wrong site path / off-origin) is rejected
+    def untrusted_autologin_rest(request: httpx.Request):
+        if "core_webservice_get_site_info" in request.content.decode():
+            return httpx.Response(200, json={"userid": 22329})
+        return httpx.Response(
+            200,
+            json={"key": "k2", "autologinurl": "https://evil.example/admin/tool/mobile/autologin.php"},
+        )
+
+    moodle_api.post("https://moodle.runi.ac.il/2027/webservice/rest/server.php").mock(side_effect=untrusted_autologin_rest)
+    with pytest.raises(ValueError, match="untrusted Moodle autologin URL"):
+        websession.get_web_session_cookies(site)
+
+    # 4. Stale cached cookie triggers single refresh on SSO redirect, and same-host different-port + bounce-back
+    #    never receive MoodleSession cookies (nor Set-Cookie from the redirect response)
+    moodle_api.post("https://moodle.runi.ac.il/2027/webservice/rest/server.php").mock(side_effect=rest_handler)
+    moodle_api.post("https://moodle.runi.ac.il/2027/admin/tool/mobile/autologin.php").mock(
+        return_value=httpx.Response(
+            303,
+            headers={
+                "location": "https://moodle.runi.ac.il/2027/my/",
+                "set-cookie": "MoodleSession2027=fresh_sess; Path=/",
+            },
+        )
+    )
+    websession._save_cached_cookies(site, {"MoodleSession2027": "stale_sess"})
+    other_port_url = "https://moodle.runi.ac.il:8443/signed/report.pdf"
+    bounce_url = "https://moodle.runi.ac.il/2027/bounce-target.pdf"
+
+    def toma_handler(request: httpx.Request):
+        if "stale_sess" in request.headers.get("cookie", ""):
+            return httpx.Response(303, headers={"location": "https://auth.runi.ac.il/saml/sso"})
+        assert "fresh_sess" in request.headers.get("cookie", "")
+        return httpx.Response(
+            302,
+            headers={
+                "location": other_port_url,
+                "set-cookie": "MoodleSession2027=rotated_sess; Path=/",
+            },
+        )
+
+    def other_port_handler(request: httpx.Request):
+        assert "MoodleSession" not in request.headers.get("cookie", "")
+        return httpx.Response(302, headers={"location": bounce_url})
+
+    def bounce_handler(request: httpx.Request):
+        assert "MoodleSession" not in request.headers.get("cookie", "")
+        return httpx.Response(200, content=b"PDFDATA", headers={"content-type": "text/plain"})
+
+    moodle_api.get(toma_url).mock(side_effect=toma_handler)
+    moodle_api.get(other_port_url).mock(side_effect=other_port_handler)
+    moodle_api.get(bounce_url).mock(side_effect=bounce_handler)
+
+    dl = reading.download_file(toma_url, dest=tmp_path)
+    assert (tmp_path / dl["filename"]).read_bytes() == b"PDFDATA"
+
+    # 5. External 403 does NOT evict the healthy cached Moodle session
+    ext_403_url = "https://cdn.tomagrade.example/expired-sig.pdf"
+    moodle_api.get(toma_url).mock(return_value=httpx.Response(302, headers={"location": ext_403_url}))
+    moodle_api.get(ext_403_url).mock(return_value=httpx.Response(403))
+    with pytest.raises(AuthError, match="HTTP 403"):
+        reading.download_file(toma_url, dest=tmp_path / "x.pdf")
+    assert websession._load_cached_cookies(site) == {"MoodleSession2027": "fresh_sess"}
+
+    # 6. HTTP 200 JSON error on getfile.php without Content-Disposition raises MoodleError (not saved as .json)
+    moodle_api.get(toma_url).mock(
+        return_value=httpx.Response(
+            200,
+            json={"error": "File not found", "errorcode": "filenotfound"},
+            headers={"content-type": "application/json"},
+        )
+    )
+    with pytest.raises(client.MoodleError, match="File not found"):
+        reading.download_file(toma_url, dest=tmp_path)
+
+    # 7. Insecure http:// redirect is refused
+    moodle_api.get(toma_url).mock(
+        return_value=httpx.Response(302, headers={"location": "http://cdn.tomagrade.example/file.pdf"})
+    )
+    with pytest.raises(ValueError, match="insecure redirect"):
+        reading.download_file(toma_url, dest=tmp_path / "insecure.pdf")
+
+    # 8. HTTP 200 non-login HTML error page (even with a "Log in" link) is rejected WITHOUT evicting healthy session
+    existing_pdf = tmp_path / "existing.pdf"
+    existing_pdf.write_bytes(b"%PDF-orig")
+    moodle_api.get(toma_url).mock(
+        return_value=httpx.Response(
+            200,
+            text='<html><body>File not found. <a href="/2027/login/index.php">Log in</a></body></html>',
+            headers={"content-type": "text/html"},
+        )
+    )
+    with pytest.raises(client.MoodleError, match="HTML page"):
+        reading.read_content(toma_url)
+    assert websession._load_cached_cookies(site) == {"MoodleSession2027": "fresh_sess"}
+    with pytest.raises(client.MoodleError, match="HTML page"):
+        reading.download_file(toma_url, dest=existing_pdf, overwrite=True)
+    assert existing_pdf.read_bytes() == b"%PDF-orig"
+    assert websession._load_cached_cookies(site) == {"MoodleSession2027": "fresh_sess"}
+
+    # 9. Autologin redirecting to /my/ without setting a MoodleSession cookie itself fails (no anonymous caching)
+    websession.clear_cached_session(site)
+    moodle_api.post("https://moodle.runi.ac.il/2027/admin/tool/mobile/autologin.php").mock(
+        return_value=httpx.Response(303, headers={"location": "https://moodle.runi.ac.il/2027/my/"})
+    )
+    with pytest.raises(AuthError, match="did not establish"):
+        websession.get_web_session_cookies(site)
+    assert websession._load_cached_cookies(site) is None
+
+    # 10. autologinkeygenerationlockout returns a friendly rate-limit message
+    def lockout_rest(request: httpx.Request):
+        if "core_webservice_get_site_info" in request.content.decode():
+            return httpx.Response(200, json={"userid": 22329})
+        return httpx.Response(
+            200,
+            json={"exception": "moodle_exception", "errorcode": "autologinkeygenerationlockout", "message": "lockout"},
+        )
+
+    moodle_api.post("https://moodle.runi.ac.il/2027/webservice/rest/server.php").mock(side_effect=lockout_rest)
+    with pytest.raises(client.MoodleError, match="rate-limits"):
+        websession.get_web_session_cookies(site)
+
+    # 11. clear_web_sessions(year) is scoped to the active config profile and year
+    other_profile_file = tmp_path / "data" / "state" / "web_session_otherprofile_2027_abcdef.json"
+    other_profile_file.parent.mkdir(parents=True, exist_ok=True)
+    other_profile_file.write_text('{"cookies": {"MoodleSession2027": "other"}}', encoding="utf-8")
+    websession._save_cached_cookies(site, {"MoodleSession2027": "mine"})
+    my_file = websession._session_state_file(site)
+    assert my_file.exists()
+    websession.clear_web_sessions(2027)
+    assert not my_file.exists()
+    assert other_profile_file.exists()
+
+    # 12. Duplicate-path MoodleSession cookies (e.g. / and /2027/) do not raise CookieConflict and prefer /2027/
+    moodle_api.post("https://moodle.runi.ac.il/2027/webservice/rest/server.php").mock(side_effect=rest_handler)
+    moodle_api.post("https://moodle.runi.ac.il/2027/admin/tool/mobile/autologin.php").mock(
+        return_value=httpx.Response(
+            303,
+            headers=[
+                ("location", "https://moodle.runi.ac.il/2027/my/"),
+                ("set-cookie", "MoodleSession2027=root_sess; Path=/"),
+                ("set-cookie", "MoodleSession2027=year_sess; Path=/2027/"),
+            ],
+        )
+    )
+    assert websession.get_web_session_cookies(site) == {"MoodleSession2027": "year_sess"}
+
+    # 13. HTTP 200 login HTML on a cached session clears cache, refreshes once, and succeeds on retry
+    websession._save_cached_cookies(site, {"MoodleSession2027": "expired_sess"})
+
+    def html_then_file_handler(request: httpx.Request):
+        if "expired_sess" in request.headers.get("cookie", ""):
+            return httpx.Response(
+                200,
+                text='<html><body><form action="/2027/login/index.php"><input type="password" name="password"></form></body></html>',
+                headers={"content-type": "text/html"},
+            )
+        assert "year_sess" in request.headers.get("cookie", "")
+        return httpx.Response(200, content=b"RECOVERED", headers={"content-type": "text/plain"})
+
+    moodle_api.get(toma_url).mock(side_effect=html_then_file_handler)
+    recovered = reading.read_content(toma_url)
+    assert recovered["text"] == "RECOVERED"
+
+    # 14. fetch_web_html also refreshes once when a cached session returns an HTTP 200 login form
+    websession._save_cached_cookies(site, {"MoodleSession2027": "expired_sess"})
+    assign_page = "https://moodle.runi.ac.il/2027/mod/assign/view.php?id=53001"
+
+    def html_page_handler(request: httpx.Request):
+        if "expired_sess" in request.headers.get("cookie", ""):
+            return httpx.Response(200, text='<form action="/2027/login/index.php"><input name="logintoken"></form>')
+        assert "year_sess" in request.headers.get("cookie", "")
+        return httpx.Response(200, text="<html><body>Assignment OK</body></html>")
+
+    moodle_api.get(assign_page).mock(side_effect=html_page_handler)
+    assert "Assignment OK" in websession.fetch_web_html(site, assign_page)
+
+    # 15. Confirmed login HTML or auth redirect on a fresh session clears the rejected cookie and raises AuthError
+    websession.clear_cached_session(site)
+    moodle_api.get(assign_page).mock(
+        return_value=httpx.Response(200, text='<form action="/2027/login/index.php"><input name="logintoken"></form>')
+    )
+    with pytest.raises(AuthError, match="rejected"):
+        websession.fetch_web_html(site, assign_page)
+    assert websession._load_cached_cookies(site) is None
+
+    moodle_api.get(toma_url).mock(
+        return_value=httpx.Response(303, headers={"location": "https://moodle.runi.ac.il/2027/login/index.php"})
+    )
+    with pytest.raises(AuthError, match="rejected"):
+        reading.download_file(toma_url, dest=tmp_path / "rej.pdf")
+    assert websession._load_cached_cookies(site) is None
+
+    # 16. Explicit .json attachment on web feedback route is preserved byte-for-byte
+    raw_json_bytes = b'{"error":false,"score":97}\n'
+    moodle_api.get(toma_url).mock(
+        return_value=httpx.Response(
+            200,
+            content=raw_json_bytes,
+            headers={
+                "content-type": "application/json",
+                "content-disposition": 'attachment; filename="grading_report.json"',
+            },
+        )
+    )
+    json_dl = reading.download_file(toma_url, dest=tmp_path)
+    assert json_dl["filename"] == "grading_report.json"
+    assert (tmp_path / "grading_report.json").read_bytes() == raw_json_bytes

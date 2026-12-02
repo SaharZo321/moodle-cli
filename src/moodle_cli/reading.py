@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import mimetypes
 import os
 import posixpath
 import re
@@ -12,7 +13,7 @@ import shutil
 import tempfile
 from pathlib import Path
 from typing import Iterator
-from urllib.parse import parse_qs, parse_qsl, unquote, urlencode, urljoin, urlparse, urlunparse
+from urllib.parse import parse_qs, parse_qsl, unquote, unquote_to_bytes, urlencode, urljoin, urlparse, urlunparse
 
 import httpx
 from docx import Document
@@ -23,6 +24,7 @@ from moodle_cli.client import MoodleError, _http, call, sanitize_http_error, san
 from moodle_cli.config import AuthError, configured_years, get_site, load_config
 from moodle_cli.courses import get_course_contents
 from moodle_cli.formatting import MAX_FILENAME_BYTES, html_to_text, sanitize_filename, unescape_text
+from moodle_cli.websession import open_web_file_stream
 
 MAX_CHARS = 30_000
 MAX_READ_BYTES = 25 * 1024 * 1024
@@ -32,6 +34,41 @@ MAX_REDIRECTS = 5
 
 PPTX = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
 DOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+_CD_FILENAME_STAR_RE = re.compile(r"(?:^|;)\s*filename\*\s*=\s*([A-Za-z0-9_-]+)?'[^']*'([^;\r\n]+)", re.I)
+_CD_FILENAME_RE = re.compile(r'(?:^|;)\s*filename\s*=\s*(?:"([^"\r\n]+)"|([^;\s\r\n]+))', re.I)
+_CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
+
+
+def _is_web_file_url(path: str) -> bool:
+    low = (path or "").lower()
+    return "/plagiarism/" in low and low.endswith("/getfile.php")
+
+
+def _filename_from_content_disposition(header_value: str | None) -> str | None:
+    if not header_value:
+        return None
+    if match := _CD_FILENAME_STAR_RE.search(header_value):
+        charset = (match.group(1) or "utf-8").strip()
+        raw_bytes = unquote_to_bytes(match.group(2).strip().strip('"'))
+        try:
+            raw = raw_bytes.decode(charset, errors="replace")
+        except LookupError:
+            raw = raw_bytes.decode("utf-8", errors="replace")
+    elif match := _CD_FILENAME_RE.search(header_value):
+        raw = (match.group(1) or match.group(2) or "").strip()
+    else:
+        return None
+    raw = _CTRL_CHARS_RE.sub("", raw)
+    raw = raw.rsplit("/", 1)[-1].rsplit("\\", 1)[-1].strip()
+    return raw or None
+
+
+def _fallback_web_filename(url: str, content_type: str) -> str:
+    parsed = urlparse(url)
+    cmid_vals = parse_qs(parsed.query).get("cmid")
+    stem = f"graded_submission_{cmid_vals[0]}" if cmid_vals and cmid_vals[0].isdigit() else "graded_submission"
+    ext = ".pdf" if content_type == "application/pdf" else (mimetypes.guess_extension(content_type) or "")
+    return f"{stem}{ext}"
 
 
 def _origin(url: str | httpx.URL) -> tuple[str, str, int]:
@@ -232,10 +269,32 @@ def _notebook(notebook: dict) -> str:
     return "\n\n".join(cells)[:MAX_EXTRACTED_CHARS]
 
 
+def _reject_unexpected_html_feedback(response: httpx.Response, kind: str) -> None:
+    """Reject HTTP 200 HTML error/login pages returned by web feedback endpoints."""
+    if kind != "text/html":
+        return
+    cd = response.headers.get("content-disposition") or ""
+    if "attachment" in cd.lower() or _filename_from_content_disposition(cd):
+        return
+    raise MoodleError(
+        "Moodle returned an HTML page instead of a graded submission file "
+        "(the file may not be available yet or your session may have expired)."
+    )
+
+
 def _file_text(url: str, year: int) -> tuple[str, str]:
-    name = unquote(urlparse(url).path.rsplit("/", 1)[-1]) or "file"
-    with _open_file_stream(url, year) as response:
+    parsed = urlparse(url)
+    is_web_file = _is_web_file_url(parsed.path)
+    name = unquote(parsed.path.rsplit("/", 1)[-1]) or "file"
+    stream_cm = open_web_file_stream(get_site(year), url) if is_web_file else _open_file_stream(url, year)
+    with stream_cm as response:
         kind = response.headers.get("content-type", "").split(";")[0].strip().lower()
+        if is_web_file:
+            _reject_unexpected_html_feedback(response, kind)
+            name = (
+                _filename_from_content_disposition(response.headers.get("content-disposition"))
+                or _fallback_web_filename(url, kind)
+            )
         content = _read_bounded(
             response,
             MAX_READ_BYTES,
@@ -278,11 +337,12 @@ def read_content(url: str, offset: int = 0, year: int | None = None) -> dict:
             raise ValueError("Page URL must include a numeric ?id=<cmid> query parameter.")
         cmid = int(id_values[0])
         name, text = _page_text(cmid, resolved_year)
-    elif "/pluginfile.php/" in path or "/webservice/pluginfile.php/" in path:
+    elif "/pluginfile.php/" in path or "/webservice/pluginfile.php/" in path or _is_web_file_url(path):
         name, text = _file_text(url, resolved_year)
     else:
         raise ValueError(
-            "Pass a file URL (.../pluginfile.php/...) or a Page URL (.../mod/page/view.php?id=...)."
+            "Pass a file URL (.../pluginfile.php/... or .../plagiarism/.../getfile.php) "
+            "or a Page URL (.../mod/page/view.php?id=...)."
         )
     part = text[offset : offset + MAX_CHARS]
     end = offset + len(part)
@@ -346,42 +406,73 @@ def download_file(
     dest_is_dir: bool = False,
     year: int | None = None,
 ) -> dict:
-    """Download a Moodle pluginfile.php URL directly to disk."""
+    """Download a Moodle pluginfile.php or web-session feedback file URL directly to disk."""
     resolved_year = _site_year(url, preferred_year=year)
     parsed = urlparse(url)
-    if "/pluginfile.php/" not in parsed.path and "/webservice/pluginfile.php/" not in parsed.path:
-        raise ValueError("Pass a Moodle file URL (.../pluginfile.php/...).")
+    is_web_file = _is_web_file_url(parsed.path)
+    if "/pluginfile.php/" not in parsed.path and "/webservice/pluginfile.php/" not in parsed.path and not is_web_file:
+        raise ValueError("Pass a Moodle file URL (.../pluginfile.php/... or .../plagiarism/.../getfile.php).")
 
+    target_is_dir = dest is None or dest_is_dir or (dest.exists() and dest.is_dir()) or str(dest).endswith(("/", "\\"))
     raw_name = unquote(parsed.path.rsplit("/", 1)[-1]) or "download"
     safe_name = sanitize_filename(raw_name, fallback="download")
 
-    if dest is None:
-        out_path = Path.cwd() / safe_name
-    elif dest_is_dir or (dest.exists() and dest.is_dir()) or str(dest).endswith(("/", "\\")):
-        dest.mkdir(parents=True, exist_ok=True)
-        out_path = dest / safe_name
-    else:
-        out_path = dest
+    out_path: Path | None = None
+    if not is_web_file or not target_is_dir:
+        if dest is None:
+            out_path = Path.cwd() / safe_name
+        elif target_is_dir:
+            dest.mkdir(parents=True, exist_ok=True)
+            out_path = dest / safe_name
+        else:
+            out_path = dest
 
-    if out_path.is_symlink():
-        raise ValueError(f"Refusing to write to symlink destination: {out_path}")
-    if out_path.exists() and not overwrite:
-        return {"path": str(out_path), "filename": out_path.name, "bytes": out_path.stat().st_size, "skipped": True}
+        if out_path.is_symlink():
+            raise ValueError(f"Refusing to write to symlink destination: {out_path}")
+        if out_path.exists() and not overwrite:
+            return {"path": str(out_path), "filename": out_path.name, "bytes": out_path.stat().st_size, "skipped": True}
+        out_path.parent.mkdir(parents=True, exist_ok=True)
 
-    out_path.parent.mkdir(parents=True, exist_ok=True)
     limit_msg = f"File exceeds {MAX_DOWNLOAD_BYTES // (1024 * 1024)} MB download limit."
+    stream_cm = open_web_file_stream(get_site(resolved_year), url) if is_web_file else _open_file_stream(url, resolved_year)
 
-    with _open_file_stream(url, resolved_year) as response:
+    with stream_cm as response:
         kind = response.headers.get("content-type", "").split(";")[0].strip().lower()
+        cd_name = _filename_from_content_disposition(response.headers.get("content-disposition")) if is_web_file else None
+        if is_web_file:
+            _reject_unexpected_html_feedback(response, kind)
         cl = response.headers.get("content-length", "").strip()
         if cl.isdigit() and int(cl) > MAX_DOWNLOAD_BYTES:
             raise ValueError(limit_msg)
 
+        if out_path is None:
+            resolved_name = cd_name or _fallback_web_filename(url, kind)
+            safe_name = sanitize_filename(resolved_name, fallback="download")
+            if dest is None:
+                out_path = Path.cwd() / safe_name
+            else:
+                dest.mkdir(parents=True, exist_ok=True)
+                out_path = dest / safe_name
+            if out_path.is_symlink():
+                raise ValueError(f"Refusing to write to symlink destination: {out_path}")
+            if out_path.exists() and not overwrite:
+                return {
+                    "path": str(out_path),
+                    "filename": out_path.name,
+                    "bytes": out_path.stat().st_size,
+                    "skipped": True,
+                }
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+
+        explicit_json_attachment = bool(cd_name and cd_name.lower().endswith((".json", ".ipynb")))
         fd, tmp_name = tempfile.mkstemp(prefix=".mdl-dl-", suffix=".part", dir=str(out_path.parent))
         tmp_path = Path(tmp_name)
         total = 0
         try:
-            if kind == "application/json" and not safe_name.lower().endswith((".json", ".ipynb")):
+            if kind == "application/json" and (
+                (is_web_file and not explicit_json_attachment)
+                or (not is_web_file and not safe_name.lower().endswith((".json", ".ipynb")))
+            ):
                 os.close(fd)
                 raw = _read_bounded(response, MAX_DOWNLOAD_BYTES, limit_msg)
                 try:
