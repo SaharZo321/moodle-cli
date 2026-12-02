@@ -1,6 +1,6 @@
 [project]
 name = "moodle-cli"
-version = "1.2.0"
+version = "1.2.1"
 description = "Lightweight cross-platform CLI for Moodle (Reichman University and other Moodle sites)"
 readme = "README.md"
 license = "MIT"

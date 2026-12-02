@@ -4,17 +4,20 @@ from __future__ import annotations
 
 import hashlib
 import html
+from html.parser import HTMLParser
 import json
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime
 from pathlib import Path
+from urllib.parse import urljoin, urlparse
 
 import httpx
 
 from moodle_cli.client import MoodleError, call_site, redact_secrets, sanitize_http_error, upload_draft_file
 from moodle_cli.config import AuthError, Site, atomic_write_text, config_path, data_dir, get_site
 from moodle_cli.formatting import browser_url, file_list, fmt_date, html_to_text, unescape_text
+from moodle_cli.websession import fetch_web_html, is_same_site_url
 
 STATUSES = ("all", "pending", "submitted")
 
@@ -66,6 +69,82 @@ def list_assignments(status: str = "all", include_overdue: bool = False, year: i
     return assignments
 
 
+class _FeedbackLinkParser(HTMLParser):
+    """Extract web-only grading feedback file links (e.g. TomaGrade) from an assignment page."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.links: list[tuple[str, str]] = []
+        self._href: str | None = None
+        self._text: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag.lower() == "a":
+            attr_map = {k.lower(): (v or "") for k, v in attrs}
+            if href := attr_map.get("href", "").strip():
+                self._href = href
+                self._text = []
+
+    def handle_data(self, data: str) -> None:
+        if self._href is not None:
+            self._text.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() == "a" and self._href is not None:
+            self.links.append((self._href, " ".join("".join(self._text).split())))
+            self._href = None
+            self._text = []
+
+
+def _feedback_fileareas(feedback_plugins: list[dict]) -> list[dict]:
+    """Return feedback fileareas excluding internal editpdf working/stamp areas."""
+    areas: list[dict] = []
+    for plugin in feedback_plugins:
+        if not isinstance(plugin, dict):
+            continue
+        ptype = str(plugin.get("type") or "").lower()
+        for fa in plugin.get("fileareas", []):
+            if not isinstance(fa, dict):
+                continue
+            area = str(fa.get("area") or "").lower()
+            if ptype == "editpdf" and area and area != "download":
+                continue
+            areas.append(fa)
+    return areas
+
+
+def _discover_web_feedback_files(site: Site, assign_url: str) -> list[dict]:
+    """Inspect the assignment web page for plugin feedback file links (e.g. TomaGrade)."""
+    if not site.private_token:
+        return []
+    try:
+        page_html = fetch_web_html(site, assign_url)
+    except (AuthError, MoodleError, httpx.HTTPError, ValueError, KeyError, TypeError):
+        return []
+
+    parser = _FeedbackLinkParser()
+    parser.feed(page_html)
+    parser.close()
+
+    found: list[dict] = []
+    seen_urls: set[str] = set()
+    for href, label in parser.links:
+        try:
+            full_url = urljoin(assign_url, href)
+            if not is_same_site_url(full_url, site.url):
+                continue
+            path_low = urlparse(full_url).path.lower()
+        except ValueError:
+            continue
+        if "/plagiarism/" in path_low and path_low.endswith("/getfile.php"):
+            if full_url in seen_urls:
+                continue
+            seen_urls.add(full_url)
+            name = "Graded submission (TomaGrade)" if "/tomagrade/" in path_low else (label or "Graded submission")
+            found.append({"filename": name, "url": full_url})
+    return found
+
+
 def get_assignment(assignment_id: int, year: int | None = None) -> dict:
     site = get_site(year)
     for course in call_site(site, "mod_assign_get_assignments").get("courses", []):
@@ -80,6 +159,15 @@ def get_assignment(assignment_id: int, year: int | None = None) -> dict:
     submission = (attempt.get("teamsubmission") if a.get("teamsubmission") else attempt.get("submission")) or {}
     feedback = status.get("feedback") or {}
     feedback_plugins = feedback.get("plugins", [])
+    assign_url = f"{site.url}/mod/assign/view.php?id={a['cmid']}"
+    grade = html_to_text(feedback["gradefordisplay"]) if feedback.get("gradefordisplay") else None
+    feedback_files = file_list(_feedback_fileareas(feedback_plugins))
+    if grade or attempt.get("gradingstatus") == "graded":
+        seen = {f["url"] for f in feedback_files}
+        for web_file in _discover_web_feedback_files(site, assign_url):
+            if web_file["url"] not in seen:
+                seen.add(web_file["url"])
+                feedback_files.append(web_file)
 
     return {
         "id": a["id"],
@@ -87,7 +175,7 @@ def get_assignment(assignment_id: int, year: int | None = None) -> dict:
         "course": unescape_text(course.get("fullname") or ""),
         "due": fmt_date(int(a.get("duedate") or 0)),
         "cutoff": fmt_date(int(a.get("cutoffdate") or 0)),
-        "url": f"{site.url}/mod/assign/view.php?id={a['cmid']}",
+        "url": assign_url,
         "description": html_to_text(a.get("intro") or ""),
         "attachments": file_list([{"files": a.get("introattachments", [])}]),
         "submission": {
@@ -96,12 +184,12 @@ def get_assignment(assignment_id: int, year: int | None = None) -> dict:
             "files": file_list([fa for p in submission.get("plugins", []) for fa in p.get("fileareas", [])]),
             "grading_status": attempt.get("gradingstatus"),
         },
-        "grade": html_to_text(feedback["gradefordisplay"]) if feedback.get("gradefordisplay") else None,
+        "grade": grade,
         "feedback_comments": "\n\n".join(
             t for p in feedback_plugins for e in p.get("editorfields", []) if (t := html_to_text(e.get("text", "")))
         )
         or None,
-        "feedback_files": file_list([fa for p in feedback_plugins for fa in p.get("fileareas", [])]),
+        "feedback_files": feedback_files,
     }
 
 

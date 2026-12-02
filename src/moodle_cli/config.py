@@ -76,6 +76,7 @@ class Site:
     token: str
     year: int
     lang: str | None = DEFAULT_LANG
+    private_token: str | None = None
 
 
 @dataclass
@@ -83,6 +84,7 @@ class Config:
     base_url: str = DEFAULT_BASE_URL
     default_year: int | None = None
     tokens: dict[int, str] = field(default_factory=dict)
+    private_tokens: dict[int, str] = field(default_factory=dict)
     site_urls: dict[int, str] = field(default_factory=dict)
     default_site_url: str | None = None
     lang: str = DEFAULT_LANG
@@ -125,6 +127,15 @@ def _load_file_config(path: Path) -> Config:
                 tokens[int(k)] = str(v)
             except (TypeError, ValueError):
                 continue
+    private_tokens: dict[int, str] = {}
+    raw_private_tokens = raw.get("private_tokens")
+    if isinstance(raw_private_tokens, dict):
+        for k, v in raw_private_tokens.items():
+            if v:
+                try:
+                    private_tokens[int(k)] = str(v)
+                except (TypeError, ValueError):
+                    continue
     site_urls: dict[int, str] = {}
     raw_site_urls = raw.get("site_urls")
     if isinstance(raw_site_urls, dict):
@@ -149,6 +160,7 @@ def _load_file_config(path: Path) -> Config:
         base_url=base_url,
         default_year=int(default_year) if default_year is not None else None,
         tokens=tokens,
+        private_tokens=private_tokens,
         site_urls=site_urls,
         default_site_url=default_site_url,
         lang=lang,
@@ -177,6 +189,7 @@ def load_config() -> Config:
         cfg.env_site_url = new_site
         cfg.default_site_url = new_site
         cfg.tokens = {y: t for y, t in cfg.tokens.items() if y in keep}
+        cfg.private_tokens = {y: t for y, t in cfg.private_tokens.items() if y in keep}
         cfg.site_urls = {y: new_site for y in keep}
         if cfg.default_year not in cfg.tokens:
             cfg.default_year = None
@@ -185,17 +198,29 @@ def load_config() -> Config:
         # Only retain file tokens whose resolved URL matches the overridden base_url/<year>.
         keep = {y for y in cfg.tokens if site_url_for_year(cfg, y) == f"{new_base}/{y}"}
         cfg.tokens = {y: t for y, t in cfg.tokens.items() if y in keep}
+        cfg.private_tokens = {y: t for y, t in cfg.private_tokens.items() if y in keep}
         cfg.site_urls.clear()
         cfg.default_site_url = None
         if cfg.default_year not in cfg.tokens:
             cfg.default_year = None
         cfg.base_url = new_base
 
+    env_private_years: set[int] = set()
+    for key, value in os.environ.items():
+        if key.startswith("MOODLE_PRIVATE_TOKEN_") and value:
+            suffix = key.removeprefix("MOODLE_PRIVATE_TOKEN_")
+            if suffix.isdigit():
+                y = int(suffix)
+                cfg.private_tokens[y] = value
+                env_private_years.add(y)
+
     for key, value in os.environ.items():
         if key.startswith("MOODLE_TOKEN_") and value:
             suffix = key.removeprefix("MOODLE_TOKEN_")
             if suffix.isdigit():
                 y = int(suffix)
+                if cfg.tokens.get(y) != value and y not in env_private_years:
+                    cfg.private_tokens.pop(y, None)
                 cfg.tokens[y] = value
                 if cfg.env_site_url is not None:
                     cfg.site_urls[y] = cfg.env_site_url
@@ -249,6 +274,10 @@ def save_config(cfg: Config) -> Path:
         "lang": cfg.lang,
         "tokens": {str(year): token for year, token in sorted(cfg.tokens.items())},
     }
+    if cfg.private_tokens:
+        payload["private_tokens"] = {
+            str(year): ptok for year, ptok in sorted(cfg.private_tokens.items()) if ptok
+        }
     if cfg.site_urls:
         payload["site_urls"] = {
             str(year): normalize_base_url(url) for year, url in sorted(cfg.site_urls.items())
@@ -281,10 +310,13 @@ def save_token(
     lang: str | None = None,
     site_url: str | None = None,
     set_default_site: bool = True,
+    private_token: str | None = None,
 ) -> Path:
-    """Persist a Moodle mobile token for a specific academic year (or exact site_url)."""
+    """Persist a Moodle mobile token (and optional private token) for a specific academic year (or exact site_url)."""
     check_origin_conflict(base_url=base_url, site_url=site_url)
     cfg = _load_file_config(config_path())
+    prev_token = cfg.tokens.get(year)
+    prev_url = site_url_for_year(cfg, year) if year in cfg.tokens else None
     target_origin_url = site_url or base_url
     if target_origin_url:
         normalized_target = normalize_base_url(target_origin_url)
@@ -312,7 +344,18 @@ def save_token(
             cfg.default_site_url = None
     if lang is not None:
         cfg.lang = normalize_lang(lang)
-    cfg.tokens[year] = token.strip()
+    new_token = token.strip()
+    new_url = site_url_for_year(cfg, year)
+    credentials_changed = prev_token is not None and (prev_token != new_token or prev_url != new_url)
+    cfg.tokens[year] = new_token
+    if private_token and private_token.strip():
+        cfg.private_tokens[year] = private_token.strip()
+    elif private_token is not None or credentials_changed:
+        cfg.private_tokens.pop(year, None)
+    if credentials_changed:
+        from moodle_cli.websession import clear_web_sessions
+
+        clear_web_sessions(year)
     if set_default or cfg.default_year is None:
         cfg.default_year = year
     return save_config(cfg)
@@ -323,6 +366,7 @@ def remove_token(year: int | None = None) -> Path:
     cfg = _load_file_config(config_path())
     if year is None:
         cfg.tokens.clear()
+        cfg.private_tokens.clear()
         cfg.site_urls.clear()
         cfg.default_year = None
         cfg.default_site_url = None
@@ -330,6 +374,7 @@ def remove_token(year: int | None = None) -> Path:
     else:
         was_default = cfg.default_year == year
         cfg.tokens.pop(year, None)
+        cfg.private_tokens.pop(year, None)
         cfg.site_urls.pop(year, None)
         if was_default:
             cfg.default_year = max(cfg.tokens) if cfg.tokens else None
@@ -338,6 +383,9 @@ def remove_token(year: int | None = None) -> Path:
         if not cfg.tokens:
             cfg.default_site_url = None
             cfg.base_url = DEFAULT_BASE_URL
+    from moodle_cli.websession import clear_web_sessions
+
+    clear_web_sessions(year)
     return save_config(cfg)
 
 
@@ -361,6 +409,7 @@ def get_site(year: int | None = None) -> Site:
         token=cfg.tokens[target_year],
         year=target_year,
         lang=api_lang,
+        private_token=cfg.private_tokens.get(target_year),
     )
 
 

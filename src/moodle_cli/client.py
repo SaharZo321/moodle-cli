@@ -22,7 +22,7 @@ _http = httpx.Client(timeout=30)
 atexit.register(_http.close)
 _user_id_cache: dict[tuple[str, str], int] = {}
 
-_URL_SECRET_RE = re.compile(r"([?&](?:token|wstoken|password|pass)=)[^&\s'\"]+", re.I)
+_URL_SECRET_RE = re.compile(r"([?&](?:token|wstoken|privatetoken|key|password|pass)=)[^&\s'\"]+", re.I)
 
 
 def redact_secrets(text: str, token: str | None = None) -> str:

@@ -718,3 +718,52 @@ def test_login_with_browser_zendriver_cdp_capture_origin_pinning_and_errors(monk
     assert "Details: Could not determine browser executable." in msg
     assert "-----" not in msg
     assert "MOODLE_BROWSER_PATH" in msg
+
+
+def test_private_token_capture_storage_and_env(monkeypatch):
+    from moodle_cli.auth import consume_private_token, parse_mobile_redirect_tokens
+
+    payload = base64.b64encode(b"sig:::ws_tok_123:::priv_tok_456").decode()
+    tok, priv = parse_mobile_redirect_tokens(f"moodlemobile://token={payload}")
+    assert tok == "ws_tok_123"
+    assert priv == "priv_tok_456"
+
+    # parse_mobile_redirect remembers privatetoken for consume_private_token
+    assert parse_mobile_redirect(f"moodlemobile://token={payload}") == "ws_tok_123"
+    assert consume_private_token("ws_tok_123") == "priv_tok_456"
+    assert consume_private_token("ws_tok_123") is None
+
+    # Persisted in config and removed on logout
+    save_token(2027, "ws_tok_123", private_token="priv_tok_456")
+    assert get_site(2027).private_token == "priv_tok_456"
+    assert load_config().private_tokens == {2027: "priv_tok_456"}
+
+    # Env var override works; overriding only MOODLE_TOKEN_2027 drops mismatched file private token
+    monkeypatch.setenv("MOODLE_PRIVATE_TOKEN_2027", "env_priv_789")
+    assert get_site(2027).private_token == "env_priv_789"
+    monkeypatch.delenv("MOODLE_PRIVATE_TOKEN_2027")
+
+    monkeypatch.setenv("MOODLE_TOKEN_2027", "different_env_tok")
+    assert get_site(2027).private_token is None
+    monkeypatch.delenv("MOODLE_TOKEN_2027")
+
+    # Replacing wstoken with private_token=None clears stale private_token and cached web sessions
+    from moodle_cli import websession
+
+    websession._save_cached_cookies(get_site(2027), {"MoodleSession2027": "sess_old"})
+    sess_file = websession._session_state_file(get_site(2027))
+    assert sess_file.exists()
+
+    save_token(2027, "ws_tok_new", private_token=None)
+    assert get_site(2027).private_token is None
+    assert not sess_file.exists()
+
+    # Logout clears cached web-session files on disk too
+    save_token(2027, "ws_tok_new", private_token="priv_new")
+    websession._save_cached_cookies(get_site(2027), {"MoodleSession2027": "sess_new"})
+    sess_file2 = websession._session_state_file(get_site(2027))
+    assert sess_file2.exists()
+
+    remove_token(2027)
+    assert 2027 not in load_config().private_tokens
+    assert not sess_file2.exists()
